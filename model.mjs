@@ -17,8 +17,16 @@ export function bounds(ref) {
 }
 const isNegative=s=> /^(отриц|не (обн|выяв)|не обн|отсутств)/i.test(s.trim());
 export function classify(raw, ref) {
-  if(/^\s*—|не определяет|не определял|не исследовал|не выполнял/i.test(raw)) return 'unknown';
+  if(/^\s*—|не определяет|не определял|не исследовал|не выполнял|материал на стекле отсутствует/i.test(raw)) return 'unknown';
   const n=numeric(raw), b=bounds(ref);
+  // A microscopy interval is not an exact number, but can lie wholly within a reference.
+  const interval=raw.trim().match(/^(\d+(?:[.,]\d+)?)\s*[–—-]\s*(\d+(?:[.,]\d+)?)$/);
+  if(interval&&b) {
+    const low=+interval[1].replace(',','.'),high=+interval[2].replace(',','.');
+    if(low<=high&&classify(String(low),ref)==='inside'&&classify(String(high),ref)==='inside')return 'inside';
+    if(low<=high&&((b.low!=null&&(high<b.low||(b.lowOpen&&high===b.low)))||(b.high!=null&&(low>b.high||(b.highOpen&&low===b.high)))))return 'outside';
+    return 'unknown';
+  }
   if(!n&&b&&isNegative(raw)&&(b.low===null||b.low<=0))return 'inside';
   if(n&&b) {
     if(n.operator==='=') return (b.low!=null&&(n.value<b.low||(b.lowOpen&&n.value===b.low))) || (b.high!=null&&(n.value>b.high||(b.highOpen&&n.value===b.high))) ? 'outside':'inside';
@@ -26,7 +34,9 @@ export function classify(raw, ref) {
     if(/[>≥]/.test(n.operator)&&b.high==null&&b.low!=null&&n.value>=b.low) return 'inside';
     return 'unknown';
   }
+  if(!raw.includes('⚠')&&/отсутств.*\/.*незначительное количество/i.test(ref||'')&&/^в (небольшом|незначительном) количестве$/i.test(raw.trim()))return 'inside';
   if (/^отриц|^не обнаруж|^не выяв|^отсутств/i.test(ref||'')) return isNegative(raw)?'inside':'outside';
+  if(/^обнаружен[аы]?$/i.test(ref||''))return isNegative(raw)?'outside':/^обнаружен[аы]?$/i.test(raw.trim())?'inside':'unknown';
   if (/нормоценоз/i.test(ref||'')) return /дисбиоз/i.test(raw)?'outside':/нормоценоз/i.test(raw)?'inside':'unknown';
   return raw.includes('⚠')?'outside':'unknown';
 }
@@ -53,10 +63,13 @@ export function parseMarkdown(markdown) {
       tables.push({section,context:paragraph,header:rows[0],rows:rows.slice(2)});
     } else if(line.trim()&&!line.startsWith('---')) paragraph=line;
   }
-  const noteTable=tables.find(t=>t.section.startsWith('Примечания к результатам '));
-  const newDate=noteTable?.section.match(datePattern)?.[0];
+  const noteTables=tables.filter(t=>t.section.startsWith('Примечания к результатам '));
+  const newDates=new Set(noteTables.map(t=>t.section.match(datePattern)?.[0]).filter(Boolean));
   const notes=new Map();
-  for(const row of noteTable?.rows||[]){const key=row[0]+'|'+row[1];if(!notes.has(key))notes.set(key,[]);notes.get(key).push(row[2]);}
+  for(const table of noteTables) {
+    const date=table.section.match(datePattern)?.[0];
+    for(const row of table.rows){const key=date+'|'+row[0]+'|'+row[1];if(!notes.has(key))notes.set(key,[]);notes.get(key).push(row[2]);}
+  }
   const metrics=[];
   for(let ti=0;ti<tables.length;ti++) {
     const table=tables[ti];
@@ -72,7 +85,9 @@ export function parseMarkdown(markdown) {
       if(section==='Посев мочи — новые результаты' && name!=='Посев мочи на микрофлору и дрожжеподобные грибы рода Candida, с определением чувствительности к основному спектру антимикробных препаратов') continue;
       const unit=unitIndex>=0?row[unitIndex]:(header[1]==='КОЕ/мл'?'КОЕ/мл':'');
       const ref=refIndex>=0?row[refIndex]:'';
-      const metric={id:`m${ti}-${ri}`,name,unit,reference:ref,group:groupFor(section),section,observations:[],notes:notes.get(section+'|'+name)?.shift()||''};
+      const datedNotes=new Map([...newDates].map(date=>[date,notes.get(date+'|'+section+'|'+name)?.shift()||'']));
+      const metricNotes=[...datedNotes].filter(([,note])=>note);
+      const metric={id:`m${ti}-${ri}`,name,unit,reference:ref,group:groupFor(section),section,observations:[],notes:metricNotes.length===1?metricNotes[0][1]:metricNotes.map(([date,note])=>date+': '+note).join('; ')};
       let columns=dated.map(x=>({...x,context:''}));
       if(headingDate&&header.includes('Результат')) columns.push({i:header.indexOf('Результат'),date:headingDate,context:''});
       if(!columns.length&&headingDate) columns=header.slice(starts).map((h,j)=>({i:j+starts,date:headingDate,context:['Результат','КОЕ/мл'].includes(h)?'':h}));
@@ -81,22 +96,24 @@ export function parseMarkdown(markdown) {
         const raw=row[column.i];
         if(!raw||raw==='—')continue;
         let reference=ref;
-        const note=column.date===newDate?metric.notes:'';
+        const fromNewReport=newDates.has(column.date);
+        const note=datedNotes.get(column.date)||'';
         const rn=note.match(/реф\.?\s*:?[ ]*(.*)/i);
         if(rn) reference=rn[1].split(';')[0];
+        if(note.includes('референс в бланке не указан'))reference='';
         // Convert laboratory bounds only when the source explicitly uses g/dL.
-        if(column.date===newDate&&unit==='г/л'&&note.includes('г/дл')) {
+        if(fromNewReport&&unit==='г/л'&&note.includes('г/дл')) {
           const b=bounds(reference);
           if(b?.low!=null&&b?.high!=null) reference=`${b.low*10}–${b.high*10}`;
         }
-        if(column.date===newDate&&name==='ТТГ') {
+        if(fromNewReport&&name==='ТТГ') {
           const firstTrimester=note.match(/I триместр\s+([\d,]+[–-][\d,]+)/);
           if(firstTrimester)reference=firstTrimester[1];
         }
-        if(column.date===newDate&&name==='МНО (междунар. нормализ. отношение)'&&note.includes('не указан'))reference='';
-        if(column.date===newDate&&/Бактерии|Соли/.test(name)&&note.includes('отсутствуют'))reference='отсутствуют';
-        if(column.date===newDate&&name==='Антитела к краснухе IgM (Rubella IgM)')reference='отрицательно';
-        if(column.date===newDate&&name==='Антитела к краснухе IgG (Rubella IgG)')reference='≥ 10';
+        if(fromNewReport&&name==='МНО (междунар. нормализ. отношение)'&&note.includes('не указан'))reference='';
+        if(fromNewReport&&/Бактерии|Соли/.test(name)&&note.includes('отсутствуют'))reference='отсутствуют';
+        if(fromNewReport&&name==='Антитела к краснухе IgM (Rubella IgM)')reference='отрицательно';
+        if(fromNewReport&&name==='Антитела к краснухе IgG (Rubella IgG)')reference='≥ 10';
         if(name==='Прогестерон'&&markdown.includes('_'+column.date)&&markdown.includes('Беременность подтверждена:')) {
           const firstTrimester=ref.match(/Беременность I трим\.:\s*([\d,]+[–-][\d,]+)/);
           if(firstTrimester)reference=firstTrimester[1];
@@ -105,8 +122,8 @@ export function parseMarkdown(markdown) {
         let caution='';
         if(name==='Средняя концентрация Hb в эритроците (MCHC)'&&unit==='г/л'&&value?.value<100) caution='Масштаб отличается от остальных записей. Уточните единицы в исходном бланке. Значение сохранено и исключено из линии графика.';
         const pregnancy=!!confirmedPregnancy&&isoDate(column.date)>=isoDate(confirmedPregnancy);
-        const referenceOrigin=column.date===newDate?'Новый бланк':'Исходный файл';
-        const pregnancyReference=pregnancy&&((name==='ТТГ'&&column.date===newDate)||name==='Прогестерон');
+        const referenceOrigin=fromNewReport?'Новый бланк':'Исходный файл';
+        const pregnancyReference=pregnancy&&((name==='ТТГ'&&fromNewReport&&/I триместр/.test(note))||name==='Прогестерон');
         metric.observations.push({date:column.date,iso:isoDate(column.date),raw,value:value?.value??null,operator:value?.operator??null,reference,bounds:bounds(reference),status:classify(raw,reference),context:column.context,caution,pregnancy,referenceOrigin,pregnancyReference});
       }
       // Original headers sometimes label the qualitative reference as column 1.

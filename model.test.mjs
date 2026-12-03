@@ -36,6 +36,23 @@ test('dates and fixed-date qualitative columns retain every nonempty result',()=
  assert.deepEqual(m.metrics[1].observations.map(x=>x.date),['04.06.2026','20.11.2026']);
  assert.equal(m.metrics[0].observations[1].reference,'120–150');
 });
+test('references stay attached to their own report dates across multiple updates',()=>{
+ const md='## Sample\n\n|Показатель|Ед. изм.|Референсные значения|01.01.2024|20.11.2026|27.11.2026|\n|---|---|---|---|---|---|\n|Value||1–5|4|6|7|\n\n## Примечания к результатам 20.11.2026\n\n|Раздел|Показатель|Пояснение|\n|---|---|---|\n|Sample|Value|реф. 2–6|\n\n## Примечания к результатам 27.11.2026\n\n|Раздел|Показатель|Пояснение|\n|---|---|---|\n|Sample|Value|реф. 3–8|';
+ const obs=parseMarkdown(md).metrics[0].observations;
+ assert.deepEqual(obs.map(o=>o.reference),['1–5','2–6','3–8']);
+ assert.deepEqual(obs.map(o=>o.status),['inside','inside','inside']);
+});
+test('microscopy ranges and absent samples do not become exact numeric points',()=>{
+ assert.equal(numeric('3–7'),null);
+ assert.equal(numeric('<1:1'),null);
+ assert.equal(classify('3–7','≤ 30'),'inside');
+ assert.equal(classify('3–7','≤ 5'),'unknown');
+ assert.equal(classify('31–40','≤ 30'),'outside');
+ assert.equal(classify('Материал на стекле отсутствует','≤ 10'),'unknown');
+ assert.equal(classify('в небольшом количестве','отсутствует / незначительное количество'),'inside');
+ assert.equal(classify('в умеренном количестве ⚠','отсутствует / незначительное количество'),'outside');
+ assert.equal(classify('не обнаружена','обнаружена'),'outside');
+});
 test('encryption rejects wrong passwords and modified data',async()=>{
  const payload={marker:'private sample',records:[1,2]};
  const vault=await seal(payload,'correct-test-password-123');
